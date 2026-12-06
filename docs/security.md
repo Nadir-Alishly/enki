@@ -33,7 +33,7 @@ Enki has no telemetry and no server of its own. Everything below happens on your
 | Loops stop at their limit | Past an edge's `max`, the step goes to the orchestrator, and only the user can take it further. A step handed off too often stops the task |
 | Each task stays in its own worktree | The hook lets workers write only their task's worktree. The main tree, other tasks' worktrees and, for the orchestrator, all worktrees are refused |
 | Secrets stay out of commits | Enki removes everything it copied or linked before it commits |
-| Test accounts stay out of files and logs | `enki secret set <name> <value>` stores one outside the repo, readable only by you. Agents read it with `enki secret get <name>`. Enki replaces its value with `[secret:<name>]` in the events and activity log, and the `PreToolUse` hook refuses a file write that contains it |
+| Test accounts stay out of files and logs | `enki secret set <name> <value>` stores one outside the repo, readable only by you. Agents read it with `enki secret get <name>`. QA's Playwright browser types it when QA types the secret's name, so QA never sees the value: enki gives Playwright the project's secrets in a file only you can read, `~/.enki/secrets/<project>.browser.env`. Enki replaces its value with `[secret:<name>]` in the events and activity log, and the `PreToolUse` hook refuses a file write that contains it |
 | Blocked workers are handled at once | `enki ask` returns immediately, and `enki answer` allows only one-time options and logs each one |
 | Workers really run the hooks | `enki` waits for each worker to report its hooks live, and fails if it doesn't |
 | Only one QA agent uses Claude in Chrome | A machine-wide lock, for the `chrome` driver only. Playwright needs none |

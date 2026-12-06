@@ -19,3 +19,5 @@ Review the uncommitted diff of the affected repos (`git diff` and untracked file
 Give actionable findings only, ranked by severity, each with `file:line` and a concrete failure scenario. Describe the failure and its constraint. Suggest a fix only when you've thought through how it could go wrong.
 
 If gate output paths are in your brief, read them. Say plainly if you find nothing.
+
+**Visited again:** enki lists the files that changed since your last review. Review those, and how they fit what you reviewed before, not the whole diff again. Say which of your earlier findings are fixed.

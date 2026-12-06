@@ -225,7 +225,8 @@ function serverCommands(ctx) {
       if (!command) continue
       for (const { tokens } of topLevelCommands(command)) {
         if (NOT_A_SERVER.has(tokens[0])) continue
-        const end = tokens.findIndex((token, index) => index > 0 && /^-|^\d|:\d/.test(token))
+        // The command is its words up to the first flag or port; `python -m <module>` keeps its module.
+        const end = tokens.findIndex((token, index) => index > 0 && !(index === 1 && token === '-m') && /^-|^\d|:\d|\{port\}/.test(token))
         found.push(end === -1 ? tokens : tokens.slice(0, end))
       }
     }

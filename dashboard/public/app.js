@@ -222,6 +222,23 @@ function tokens(n) {
   return `${(n / 1e6).toFixed(n < 1e7 ? 1 : 0)}M`
 }
 
+/** Dollars: cents below $100, whole dollars above. */
+function money(n) {
+  if (!n) return '$0'
+  if (n < 0.01) return '<$0.01'
+  return n < 100 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString('en-US')}`
+}
+
+const NO_USAGE = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0, cost: 0, unpriced: 0 }
+const addUsage = (a, b) => Object.fromEntries(Object.keys(NO_USAGE).map(key => [key, (a?.[key] ?? 0) + (b?.[key] ?? 0)]))
+/** Each kind of token apart: cache reads dwarf the rest, and cost far less. */
+const inOut = usage => `${tokens(usage.input)} in · ${tokens(usage.cacheWrite)} cache write · ${tokens(usage.cacheRead)} cache read · ${tokens(usage.output)} out`
+const hasUsage = usage => usage.input + usage.cacheWrite + usage.cacheRead + usage.output > 0
+/** The breakdown behind a usage figure, for its tooltip. */
+const usageTitle = usage =>
+  `${tokens(usage.input)} new input tokens, ${tokens(usage.cacheWrite)} written to the cache, ${tokens(usage.cacheRead)} read from it, ${tokens(usage.output)} output tokens. ` +
+  `${money(usage.cost)} at Anthropic's API prices${usage.unpriced ? `, leaving out ${tokens(usage.unpriced)} tokens of models enki has no price for` : ''}.`
+
 function duration(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '—'
   const minutes = Math.floor(ms / 60000)
@@ -593,7 +610,7 @@ function agentCard(agent, lead) {
   const quiet = agent.state === 'not-started' ? ' agent--absent' : agent.state === 'idle' || agent.state === 'done' || agent.state === 'stopped' ? ' agent--quiet' : ''
   const pct = agent.contextWindow ? Math.min(100, (agent.context / agent.contextWindow) * 100) : 0
   const model = agent.model ? shortModel(agent.model) : null
-  const sub = [model ?? (lead ? 'Your session' : 'Model unknown'), (lead || agent.calls > 0) && plural(agent.calls, 'tool call'), agent.spent > 0 && `${tokens(agent.spent)} spent`].filter(Boolean).join(' · ')
+  const sub = [model ?? (lead ? 'Your session' : 'Model unknown'), (lead || agent.calls > 0) && plural(agent.calls, 'tool call'), hasUsage(agent.usage) && money(agent.usage.cost)].filter(Boolean).join(' · ')
   const step = agent.step
     ? `Step ${agent.step.n}: ${agent.step.text}`
     : agent.state === 'not-started'
@@ -676,7 +693,6 @@ function renderTask(task) {
   const state = TASK_STATE[task.status]
   const lead = task.agents.find(agent => agent.role === 'orchestrator')
   const workers = task.agents.filter(agent => agent.role !== 'orchestrator')
-  const totalContext = task.agents.reduce((sum, agent) => sum + agent.context, 0)
   const meta = [
     h('a', { href: projectHref(task.project.id) }, task.project.name),
     h('span', { 'aria-hidden': 'true' }, '/'),
@@ -685,7 +701,7 @@ function renderTask(task) {
     h('span', { 'aria-hidden': 'true' }, '·'),
     h('span', {}, `started ${ago(task.startedAt)}`),
   ]
-  const phase = task.status === 'done' || task.status === 'abandoned' ? null : `Phase: ${task.phase}`
+  const phase = task.status === 'done' || task.status === 'abandoned' ? null : task.now
 
   const header = h(
     'section',
@@ -700,7 +716,7 @@ function renderTask(task) {
     stats([
       { label: 'Elapsed', value: duration(elapsed(task)), note: task.finishedAt ? `finished ${ago(task.finishedAt)}` : `started ${ago(task.startedAt)}` },
       { label: 'Agents active', value: `${task.stats.active} / ${task.stats.agents}`, note: 'running now' },
-      { label: 'Tokens spent', value: tokens(task.stats.spent), note: 'all agents, cache reads not counted', title: 'New input, cache writes and output, over every message of every agent. Cache reads are left out: they cost about a tenth as much. Each agent card shows its share.' },
+      { label: 'Cost', value: money(task.stats.usage.cost), note: inOut(task.stats.usage), title: usageTitle(task.stats.usage) },
       { label: 'Plan', value: task.stats.steps ? `${task.stats.stepsDone} / ${task.stats.steps}` : '—', note: task.stats.steps ? 'steps done' : 'no steps recorded' },
     ]),
   )
@@ -723,18 +739,19 @@ function renderTask(task) {
     ),
   )
 
-  const withContext = task.agents.filter(agent => agent.context > 0)
-  // Each card names the agent and, under it, the step that ran it.
+  const used = task.agents.filter(agent => agent.usage.cost > 0)
+  const totalCost = task.stats.usage.cost
+  // Each total names the agent and, under it, the step that ran it.
   const agentName = agent => task.roles?.[agent.role]?.name ?? roleOf(agent.role).label
-  const ctxLabel = agent => (agent.role === 'orchestrator' ? agentName(agent) : `${agentName(agent)} (${agent.role})`)
-  const context = h(
+  const whoLabel = agent => (agent.role === 'orchestrator' ? agentName(agent) : `${agentName(agent)} (${agent.role})`)
+  const usageSection = h(
     'section',
-    { class: 'section panel', 'aria-labelledby': 'ctx-h', style: { gap: '12px' } },
-    sectionHead('ctx-h', 'Context in use by agent', `${tokens(totalContext)} in context now, all agents together`),
+    { class: 'section panel', 'aria-labelledby': 'use-h', style: { gap: '12px' } },
+    sectionHead('use-h', 'Usage by agent', `${money(totalCost)} · ${inOut(task.stats.usage)}, all agents together`),
     h(
       'div',
-      { class: `segments${withContext.length ? '' : ' segments--empty'}`, role: 'img', 'aria-label': `Context by agent: ${task.agents.map(agent => `${ctxLabel(agent)} ${tokens(agent.context)}`).join(', ')}` },
-      withContext.map(agent => h('span', { class: 'segment', title: `${ctxLabel(agent)}: ${tokens(agent.context)}`, ...focusable(agent.role, false), style: { flex: `${agent.context} 1 0`, background: roleOf(agent.role).fill, '--role': roleOf(agent.role).line ?? roleOf(agent.role).fill } })),
+      { class: `segments${used.length ? '' : ' segments--empty'}`, role: 'img', 'aria-label': `Cost by agent: ${task.agents.map(agent => `${whoLabel(agent)} ${money(agent.usage.cost)}`).join(', ')}` },
+      used.map(agent => h('span', { class: 'segment', title: `${whoLabel(agent)}: ${usageTitle(agent.usage)}`, ...focusable(agent.role, false), style: { flex: `${agent.usage.cost} 1 0`, background: roleOf(agent.role).fill, '--role': roleOf(agent.role).line ?? roleOf(agent.role).fill } })),
     ),
     h(
       'div',
@@ -742,13 +759,14 @@ function renderTask(task) {
       task.agents.map(agent =>
         h(
           'div',
-          { class: 'total', 'aria-label': `${ctxLabel(agent)}: ${tokens(agent.context)} tokens of context`, ...focusable(agent.role) },
+          { class: 'total', title: usageTitle(agent.usage), 'aria-label': `${whoLabel(agent)}: ${money(agent.usage.cost)}, ${inOut(agent.usage)}`, ...focusable(agent.role) },
           chip(agent.role, 14),
           h(
             'span',
             { class: 'total__text' },
             h('span', { class: 'total__label' }, agentName(agent), agent.role !== 'orchestrator' && h('span', { class: 'total__step' }, agent.role)),
-            h('span', { class: 'total__value' }, tokens(agent.context), ' ', h('span', { class: 'total__pct' }, totalContext ? `${Math.round((agent.context / totalContext) * 100)}%` : '0%')),
+            h('span', { class: 'total__value' }, money(agent.usage.cost), ' ', h('span', { class: 'total__pct' }, totalCost ? `${Math.round((agent.usage.cost / totalCost) * 100)}%` : '0%')),
+            h('span', { class: 'total__step num' }, inOut(agent.usage)),
           ),
         ),
       ),
@@ -790,7 +808,7 @@ function renderTask(task) {
   )
 
   // With a workflow, its graph is the team: each step shows its agent. Older tasks keep their cards.
-  return [header, task.workflow ? workflowGraph(task) : team, context, plan, feed]
+  return [header, task.workflow ? workflowGraph(task) : team, usageSection, plan, feed]
 }
 
 // ---------- picking an agent ----------
@@ -896,7 +914,7 @@ function heatmap(project) {
 }
 
 function niceTop(max) {
-  if (max <= 0) return 1000
+  if (max <= 0) return 10
   const magnitude = 10 ** Math.floor(Math.log10(max / 2))
   const half = [1, 2, 2.5, 5, 10].map(step => step * magnitude).find(value => value * 2 >= max)
   return half * 2
@@ -905,12 +923,18 @@ function niceTop(max) {
 function tokenChart(project) {
   const range = [7, 30, 90].includes(view.range) ? view.range : 30
   const days = project.tokensByDay.slice(-range)
-  const totals = days.map(day => chartRoles(project).reduce((sum, role) => sum + (day.roles[role] ?? 0), 0))
+  // The bars are dollars: tokens of different kinds cost too differently to stack.
+  const costOf = (day, role) => day.roles[role]?.cost ?? 0
+  const totals = days.map(day => chartRoles(project).reduce((sum, role) => sum + costOf(day, role), 0))
   const rangeTotal = totals.reduce((sum, value) => sum + value, 0)
   const top = niceTop(Math.max(0, ...totals))
   const gap = range === 90 ? '1px' : range === 30 ? '3px' : '12px'
   const every = range === 7 ? 1 : range === 30 ? 5 : 15
-  const byRole = chartRoles(project).map(role => ({ role, value: days.reduce((sum, day) => sum + (day.roles[role] ?? 0), 0) }))
+  const byRole = chartRoles(project).map(role => {
+    const usage = days.reduce((sum, day) => addUsage(sum, day.roles[role]), NO_USAGE)
+    return { role, usage, value: usage.cost }
+  })
+  const rangeUsage = byRole.reduce((sum, item) => addUsage(sum, item.usage), NO_USAGE)
   const finishedOn = Object.fromEntries(project.heatmap.map(day => [day.day, day.count]))
 
   return h(
@@ -919,7 +943,7 @@ function tokenChart(project) {
     h(
       'div',
       { class: 'section__head', style: { alignItems: 'center' } },
-      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } }, h('h2', { id: 'tok-h' }, 'Tokens spent'), h('span', { class: 'section__note' }, `${tokens(rangeTotal)} in the last ${range} days, by agent type`)),
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } }, h('h2', { id: 'tok-h' }, 'Usage'), h('span', { class: 'section__note', title: usageTitle(rangeUsage) }, `${money(rangeTotal)} · ${inOut(rangeUsage)} in the last ${range} days, by agent type`)),
       h(
         'div',
         { class: 'ranges', role: 'group', 'aria-label': 'Time range' },
@@ -943,7 +967,7 @@ function tokenChart(project) {
     h(
       'div',
       { class: 'chart' },
-      h('div', { class: 'chart__y', 'aria-hidden': 'true' }, h('span', {}, tokens(top)), h('span', {}, tokens(top / 2)), h('span', {}, '0')),
+      h('div', { class: 'chart__y', 'aria-hidden': 'true' }, h('span', {}, money(top)), h('span', {}, money(top / 2)), h('span', {}, '$0')),
       h(
         'div',
         { class: 'chart__body' },
@@ -954,12 +978,12 @@ function tokenChart(project) {
           h('span', { class: 'gridline', 'aria-hidden': 'true', style: { top: '50%' } }),
           h(
             'div',
-            { class: 'bars', role: 'img', 'aria-label': `${tokens(rangeTotal)} tokens over ${range} days: ${byRole.map(item => `${roleOf(item.role).label} ${tokens(item.value)}`).join(', ')}`, style: { gap } },
+            { class: 'bars', role: 'img', 'aria-label': `${money(rangeTotal)} over ${range} days: ${byRole.map(item => `${roleOf(item.role).label} ${money(item.value)}`).join(', ')}`, style: { gap } },
             days.map((day, i) =>
               h(
                 'div',
-                { class: 'tbar', title: `${dayLabel(day.day)}: ${tokens(totals[i])} tokens, ${plural(finishedOn[day.day] ?? 0, 'task')} finished`, style: { height: `${((totals[i] / top) * 100).toFixed(2)}%` } },
-                chartRoles(project).map(role => h('span', { class: 'tbar__part', 'data-role': role, style: { height: totals[i] ? `${(((day.roles[role] ?? 0) / totals[i]) * 100).toFixed(2)}%` : '0', background: roleOf(role).fill } })),
+                { class: 'tbar', title: `${dayLabel(day.day)}: ${money(totals[i])}, ${plural(finishedOn[day.day] ?? 0, 'task')} finished`, style: { height: `${((totals[i] / top) * 100).toFixed(2)}%` } },
+                chartRoles(project).map(role => h('span', { class: 'tbar__part', 'data-role': role, style: { height: totals[i] ? `${((costOf(day, role) / totals[i]) * 100).toFixed(2)}%` : '0', background: roleOf(role).fill } })),
               ),
             ),
           ),
@@ -977,13 +1001,14 @@ function tokenChart(project) {
       byRole.map(item =>
         h(
           'div',
-          { class: 'total', 'aria-label': `${roleOf(item.role).label}: ${tokens(item.value)} tokens spent`, ...focusable(item.role) },
+          { class: 'total', title: usageTitle(item.usage), 'aria-label': `${roleOf(item.role).label}: ${money(item.value)}, ${inOut(item.usage)}`, ...focusable(item.role) },
           chip(item.role, 12),
           h(
             'span',
             { class: 'total__text' },
             h('span', { class: 'total__label' }, roleOf(item.role).label),
-            h('span', { class: 'total__value' }, tokens(item.value), ' ', h('span', { class: 'total__pct' }, `${Math.round((item.value / (rangeTotal || 1)) * 100)}%`)),
+            h('span', { class: 'total__value' }, money(item.value), ' ', h('span', { class: 'total__pct' }, `${Math.round((item.value / (rangeTotal || 1)) * 100)}%`)),
+            h('span', { class: 'total__step num' }, inOut(item.usage)),
           ),
         ),
       ),
@@ -1003,7 +1028,7 @@ function taskTable(project) {
           h(
             'div',
             { class: 'table', role: 'table', 'aria-label': 'Tasks in this project' },
-            h('div', { class: 'row row--head', role: 'row' }, ['Task ID', 'Task', 'Status', 'Duration', 'Tokens', 'When'].map((label, i) => h('span', { role: 'columnheader', class: i === 3 || i === 4 ? 'right' : null }, label))),
+            h('div', { class: 'row row--head', role: 'row' }, ['Task ID', 'Task', 'Status', 'Duration', 'Input', 'Cache write', 'Cache read', 'Output', 'Cost', 'When'].map((label, i) => h('span', { role: 'columnheader', class: i >= 3 && i <= 8 ? 'right' : null }, label))),
             project.tasks.map(task =>
               h(
                 'div',
@@ -1012,7 +1037,8 @@ function taskTable(project) {
                 h('span', { role: 'cell', style: { minWidth: '0' } }, h('a', { href: taskHref(project.id, task.id), title: task.goal ?? task.title }, task.title)),
                 h('span', { role: 'cell' }, badge(TASK_STATE[task.status])),
                 h('span', { role: 'cell', class: 'right' }, duration(elapsed(task))),
-                h('span', { role: 'cell', class: 'right' }, task.spent ? tokens(task.spent) : '—'),
+                ['input', 'cacheWrite', 'cacheRead', 'output'].map(kind => h('span', { role: 'cell', class: 'right' }, hasUsage(task.usage) ? tokens(task.usage[kind]) : '—')),
+                h('span', { role: 'cell', class: 'right', title: usageTitle(task.usage) }, hasUsage(task.usage) ? money(task.usage.cost) : '—'),
                 h('span', { role: 'cell', class: 'muted' }, ago(task.finishedAt ?? task.startedAt)),
               ),
             ),
@@ -1033,7 +1059,7 @@ function renderProject(project) {
   const done = recent.filter(task => task.status === 'done')
   const abandoned = recent.length - done.length
   const average = done.length ? done.reduce((total, task) => total + task.elapsedMs, 0) / done.length : null
-  const spent30 = project.tokensByDay.slice(-30).reduce((total, day) => total + Object.values(day.roles).reduce((a, b) => a + b, 0), 0)
+  const used30 = project.tokensByDay.slice(-30).reduce((total, day) => Object.values(day.roles).reduce(addUsage, total), NO_USAGE)
   const running = project.tasks.filter(task => task.status === 'running').length
   const waiting = project.tasks.filter(task => task.status === 'needs-you').length
   const repos = project.repos ?? []
@@ -1058,7 +1084,7 @@ function renderProject(project) {
       { label: 'Tasks finished', value: String(last30), note: change === null ? 'in the last 30 days' : `${change >= 0 ? '+' : ''}${change}% vs previous 30 days` },
       { label: 'Completed', value: recent.length ? `${Math.round((done.length / recent.length) * 100)}%` : '—', note: `${plural(abandoned, 'task')} abandoned in 30 days` },
       { label: 'Avg task duration', value: average === null ? '—' : duration(average), note: 'from start to commit' },
-      { label: 'Tokens spent', value: tokens(spent30), note: last30 ? `about ${tokens(spent30 / last30)} per task, 30 days` : 'in the last 30 days' },
+      { label: 'Cost, 30 days', value: money(used30.cost), note: `${inOut(used30)}${last30 ? ` · about ${money(used30.cost / last30)} per task` : ''}`, title: usageTitle(used30) },
     ]),
   )
   return [header, heatmap(project), tokenChart(project), taskTable(project)]

@@ -22,3 +22,5 @@ For visual work, read QA's latest screenshots in the task folder before each tun
 If the plan looks wrong or the change is bigger than the brief, stop and report it. Don't widen the scope. If a change needs a server restart, say so in your report.
 
 Your report covers what changed in this round, the files, your reasons, and anything the tester should focus on.
+
+End it with an `Affects:` line: the numbers of the acceptance criteria in `spec.md` whose behaviour this round's change could alter, such as `Affects: AC 3, 7`. Write `Affects: all` when the change reaches widely, such as shared styles, layout or a data shape. On their next visit, enki tells the tester and QA only these numbers, never your code, and they re-check only those criteria, so leave none out.

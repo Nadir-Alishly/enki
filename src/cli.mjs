@@ -268,7 +268,8 @@ const commands = {
     if (action === 'get') {
       const value = loadSecrets(config.id)[name]
       if (value === undefined) throw new EnkiError(`No secret "${name}". See: enki secret list`, EXIT.failed)
-      return process.stdout.write(`${value}\n`)
+      process.stdout.write(`${value}\n`)
+      return
     }
     if (action === 'remove') return console.log(removeSecret(config.id, name) ? `Removed ${name}.` : `No secret "${name}".`)
     if (action !== 'set') throw new EnkiError('Usage: enki secret set <name> [<value>] | get <name> | list | remove <name>', EXIT.usage)
@@ -279,7 +280,7 @@ const commands = {
     } catch (error) {
       throw new EnkiError(error.message, EXIT.usage)
     }
-    console.log(`Stored ${name}, outside the repo. Name it in briefs: an agent reads it with enki secret get ${name}. Enki keeps its value out of its logs, and refuses to write it into files.`)
+    console.log(`Stored ${name}, outside the repo. Name it in briefs: an agent reads it with enki secret get ${name}, and QA's Playwright browser types it when QA types ${name}. Enki keeps its value out of its logs, and refuses to write it into files.`)
   },
   skills(args, flags) {
     const lines = task.skillsReport({ root: requireRoot(), available: flags.available })

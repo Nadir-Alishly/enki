@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fakePlaywrightInstall, makeProject } from './helpers/harness.mjs'
@@ -41,6 +41,31 @@ test('the browser is headless, isolated, kept to local pages, and saves evidence
   assert.equal(value('--output-dir'), join(project.taskDir('demo'), 'qa-evidence'))
   assert.equal(value('--allowed-origins'), 'http://localhost:4321')
   assert.equal(value('--executable-path'), project.fakeBrowser)
+})
+
+test('the browser gets the project\'s secrets in a file only the user reads, so QA types a name, never the value', () => {
+  const { project } = teamUp(undefined, project => {
+    project.enki(['secret', 'set', 'qa-password', "Hunter-22!pw"])
+    project.enki(['secret', 'set', 'odd', "it's \\n x"])
+  })
+  const args = mcp(project).args
+  const path = args[args.indexOf('--secrets') + 1]
+  assert.ok(path.startsWith(project.env.ENKI_HOME), path)
+  assert.equal(statSync(path).mode & 0o777, 0o600)
+  // Single quotes keep a value whole in Playwright's dotenv; backticks when it has one.
+  assert.equal(readFileSync(path, 'utf8'), "qa-password='Hunter-22!pw'\nodd=`it's \\n x`\n")
+  assert.ok(!mcp(teamUp().project).args.includes('--secrets'), 'no secrets, no file')
+})
+
+test('a worker that exited in its pane is started again, and a restarted QA gets secrets stored since', () => {
+  const { project } = teamUp()
+  assert.ok(!mcp(project).args.includes('--secrets'))
+  project.enki(['secret', 'set', 'qa-password', 'Hunter-22!pw'])
+  project.herdr.script((script, state) => { state.agents['qa-demo'].exited = true })
+  const result = project.enki(['start', 'qa'])
+  assert.equal(result.code, 0, result.err)
+  assert.equal(project.herdr.calls('agent', 'start', 'qa-demo').length, 2, 'started again, not taken for running')
+  assert.ok(mcp(project).args.includes('--secrets'))
 })
 
 test('every repo URL is allowed, and nothing else', () => {

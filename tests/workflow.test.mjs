@@ -530,4 +530,7 @@ test('one visit does all of an agent’s plan steps, and a blocked visit leaves 
   const stuck = started('blocked')
   ask(stuck, 'coder', '--step', '1,2')
   assert.deepEqual([1, 2].map(n => status(stuck, n)), ['failed', 'failed'], 'blocked: the work isn’t done')
+  const decided = stuck.enki(['outcome', 'coder', 'done', '--by', 'user'])
+  assert.equal(decided.code, 0, decided.err)
+  assert.deepEqual([1, 2].map(n => status(stuck, n)), ['done', 'done'], 'the user’s decision moves the work on, and the plan with it')
 })

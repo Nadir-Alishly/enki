@@ -121,6 +121,8 @@ if (group === 'agent') {
     }
     ok(shape(target, 'idle'))
   }
+  // Real herdr keeps an exited agent's name on its pane, with no agent and an unknown status.
+  if (command === 'get' && agent(target).exited) ok({ agent: { agent_status: 'unknown', name: target, pane_id: agent(target).pane } })
   if (command === 'get') { const found = agent(target); ok({ agent: { agent: 'claude', agent_status: found.status, name: target, pane_id: found.pane, agent_session: session(target) } }) }
   if (command === 'list') {
     // The orchestrator is an unnamed agent in its own pane, as in real herdr.

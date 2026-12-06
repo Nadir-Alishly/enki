@@ -56,6 +56,8 @@ When nothing important is ambiguous, write the plan as your report and report `r
    - `Skip: <step>, <step>` to drop steps of the workflow. `Tests: none` only for a change with no testable behaviour, `QA: none` only when nothing can be checked by hand.
    - `Scope: deps` with the exact packages, `Scope: infra` for CI, Docker or server config, `Scope: git-init` for a new repo. Only what the task needs.
    - `Database: copy | shared | none` with a one-line reason, when the project has a database section: `copy` whenever tests or QA might write data.
+**A new project** (a repo with no code yet, whose `repo.json` has no test or start command): the plan picks the stack, and its approach names the commands enki needs, under a heading **Commands**: `test` and `lint` (each runs with no agent present and exits non-zero on failure), the local `url` with its port, `devServer.start` taking the task's port (`{port}`, or the `PORT` variable enki sets, such as `npm run dev -- --port {port} --strictPort`), the test files' globs, and `worktree.install` (such as `npm install`). Add `Scope: deps`: the coder creates the dependency manifest and runs the install.
+
 The tester and the coder work from the spec's public interface at the same time: keep to it. If an agent would clearly benefit from a skill it doesn't have, say so in a short note at the end, for the user to decide.
 
 ## Map tasks

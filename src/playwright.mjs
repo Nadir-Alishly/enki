@@ -83,12 +83,13 @@ export function install({ browser = false } = {}) {
 }
 
 /** The MCP config for one QA agent: headless, isolated, and pointed at the project's own pages. */
-export function mcpConfig({ config, origins, outputDir }) {
+export function mcpConfig({ config, origins, outputDir, secrets }) {
   const browser = findBrowser(config)
   const args = [mcpCli(), '--headless', '--isolated', '--output-dir', outputDir, '--allowed-origins', origins.join(';')]
   const env = {}
   if (browser.kind === 'downloaded') env.PLAYWRIGHT_BROWSERS_PATH = browsersDir()
   else args.push('--executable-path', browser.path)
+  if (secrets) args.push('--secrets', secrets)
   if (config.browser.headless === false) args.splice(args.indexOf('--headless'), 1)
   return { mcpServers: { playwright: { command: process.execPath, args, env } } }
 }

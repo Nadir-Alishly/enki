@@ -133,7 +133,7 @@ export function playbookTexts(task) {
     const text = readTaskMemory(task, repo, 'playbook.md')
     if (text !== null && !(projectIsRepo && join(repo.memoryDir, 'playbook.md') === project)) texts.push(text)
   }
-  if (projectIsRepo) texts.unshift(readFileSync(project, 'utf8'))
+  if (projectIsRepo && existsSync(project)) texts.unshift(readFileSync(project, 'utf8'))
   return texts
 }
 

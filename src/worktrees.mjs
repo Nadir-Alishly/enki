@@ -114,6 +114,8 @@ function matching(dir, pattern) {
 function fillIn(main, workdir, settings) {
   const copied = []
   const linked = []
+  // Folders to link that the main checkout doesn't have yet, such as node_modules before any install.
+  const missing = []
   for (const pattern of settings.copy) {
     for (const path of matching(main, pattern)) {
       if (existsSync(join(workdir, path))) continue // The commit already has it.
@@ -122,11 +124,15 @@ function fillIn(main, workdir, settings) {
     }
   }
   for (const path of settings.link) {
-    if (!existsSync(join(main, path)) || existsSync(join(workdir, path))) continue
+    if (existsSync(join(workdir, path))) continue
+    if (!existsSync(join(main, path))) {
+      missing.push(path)
+      continue
+    }
     symlinkSync(join(main, path), join(workdir, path))
     linked.push(path)
   }
-  return { copied, linked }
+  return { copied, linked, missing }
 }
 
 /** Creates the worktrees and returns the repos pointing at them. Undoes everything on failure. */

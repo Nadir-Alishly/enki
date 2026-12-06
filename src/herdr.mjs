@@ -82,7 +82,9 @@ export async function listAgents() {
 /** Returns the agent object, or null when no such agent is live. */
 export async function getAgent(name) {
   try {
-    return (await call(['agent', 'get', name])).agent
+    const found = (await call(['agent', 'get', name])).agent
+    // After its agent exits, herdr still gets the pane by name, with no agent in it: that worker is gone.
+    return found?.agent ? found : null
   } catch (error) {
     if (error.code === 'agent_not_found') return null
     throw error

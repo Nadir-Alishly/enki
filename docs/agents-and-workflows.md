@@ -97,6 +97,16 @@ enki agent import x.json --by user
 
 The dashboard's **Workflows** page does the same, and opens each workflow in the studio.
 
+### Visits after a fix
+
+When a step that doesn't write code runs again, enki tells it what changed since its last visit, and it re-checks only that:
+
+- **Steps that see the work,** like the reviewer, get the files changed since their last visit, and review those.
+- **Blind steps,** like the tester and QA, never get file names. They get the acceptance criteria the coder said its changes affect, from the `Affects: AC 3, 7` line at the end of its report. They re-check those and whatever failed in their previous report, and carry the rest forward. The tester runs only the tests that cover them; `verify` still runs the whole suite.
+- **No signal:** if a coder's report has no `Affects:` line, or says `Affects: all`, the tester and QA re-check everything. If the code didn't change at all, they're told so.
+
+Enki's coder writes the `Affects:` line. An agent of your own that writes code needs the same instruction to benefit, including copies of enki's coder made before this. Without it, re-checks stay full, which is safe.
+
 ## Worker skills
 
 Workers start with no skills, so they aren't distracted by, or paying context for, ones they don't need. Each loads only the skills its agent lists (on the Agents page, or `skills` in its `agent.json`), plus any its workflow's step adds for this project (in the studio's inspector, or `skills` on the step).

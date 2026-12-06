@@ -252,7 +252,7 @@ a.btn--secondary:hover { background: var(--border-subtle); color: var(--ink); }
 /* Tasks table */
 .table-scroll { overflow-x: auto; }
 .table { min-width: 620px; font-size: 14px; line-height: 20px; }
-.row { display: grid; grid-template-columns: 112px minmax(0, 1fr) 128px 80px 72px 96px; gap: 12px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--border-subtle); }
+.row { display: grid; grid-template-columns: 112px minmax(160px, 1fr) 128px 72px 64px 80px 80px 64px 72px 96px; gap: 12px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--border-subtle); }
 .row--head { padding: 8px 12px; border-bottom: 2px solid var(--ink); font-weight: 600; }
 .row:not(.row--head):hover { background: var(--surface-hover); }
 .row .right { text-align: right; font-variant-numeric: tabular-nums; }
