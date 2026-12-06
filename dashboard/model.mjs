@@ -12,6 +12,7 @@ import { loadProjectConfig, readMainMemoryTree } from '../src/memory.mjs'
 import { mapGraph } from '../src/map.mjs'
 import { enkiHome, listTasks, readEvents } from '../src/state.mjs'
 import { git, goalOf } from '../src/worktrees.mjs'
+import { addUsage, emptyUsage } from './pricing.mjs'
 
 const run = promisify(execFile)
 
@@ -227,9 +228,9 @@ function agentCards(task, events, live, tokens, config, styles) {
     else if (role === 'orchestrator' || live === null) state = 'stopped'
     else state = 'error'
     const sessions = role === 'orchestrator' ? orchestratorSessions(events, task, live) : [known?.session].filter(Boolean)
-    const usage = sessions.map(session => tokens.session(session)).filter(Boolean)
-    const spent = usage.reduce((sum, item) => sum + item.spent, 0)
-    const latest = usage.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
+    const found = sessions.map(session => tokens.session(session)).filter(Boolean)
+    const usage = found.reduce((sum, item) => addUsage(sum, item.usage), emptyUsage())
+    const latest = found.sort((a, b) => (a.at ?? '').localeCompare(b.at ?? '')).at(-1)
     const calls = activity.filter(entry => entry.role === role).length
     const stepN = role === 'orchestrator' ? task.steps?.find(step => step.owner === 'orchestrator' && step.status === 'active')?.n : known?.step
     const step = task.steps?.find(item => item.n === stepN) ?? null
@@ -242,7 +243,7 @@ function agentCards(task, events, live, tokens, config, styles) {
       effort: role === 'orchestrator' ? null : team[role]?.stepEffort ?? team[role]?.effort ?? 'high',
       step: step ? { n: step.n, text: step.text, status: step.status } : null,
       calls,
-      spent,
+      usage,
       context: latest?.context ?? 0,
       contextWindow: latest ? windowFor(latest.model, latest.context) : null,
     }
@@ -318,7 +319,6 @@ function feed(events, styles) {
       return line ? [{ at: event.t, role: line[0] ?? 'orchestrator', label: labelOf(styles, line[0] ?? 'orchestrator'), text: line[1] }] : []
     })
     .reverse()
-    .slice(0, 60)
 }
 
 function alerts(task, events, cards) {
@@ -370,6 +370,28 @@ function readTask(root, id) {
   return listTasks(root).find(task => task.id === id) ?? null
 }
 
+const PHASE_NOW = { baseline: 'Running the baseline tests', notes: 'Updating the codebase map', reporting: 'Writing the report' }
+
+/**
+ * What the task is doing now. The phase alone stays "coding" from the baseline to the notes, so a
+ * running workflow says which of its steps are at work, from the run and herdr's live states.
+ */
+function nowLine(task, cards, styles) {
+  if (task.phase === 'done') return null
+  if (!task.run || ['baseline', 'notes', 'reporting'].includes(task.phase)) return PHASE_NOW[task.phase] ?? `Phase: ${task.phase}`
+  const waiting = waitingApproval(task.run)
+  if (waiting) return `Waiting for your approval of the ${waiting === 'spec-approval' ? 'spec' : 'plan'}`
+  // A running step whose agent is idle has finished: the orchestrator hasn't read its report yet.
+  // Without herdr (stopped) or an agent (a test run), enki's own record is all there is.
+  const working = Object.entries(task.run.steps)
+    .filter(([id, step]) => step.status === 'running' && ['running', 'needs-you', 'stopped', undefined].includes(cards.find(card => card.role === id)?.state))
+    .map(([id]) => (readWorkflowNode(task, id)?.kind === 'verify' ? 'Tests' : labelOf(styles, id)))
+  if (working.length) return `Working: ${working.join(', ')}`
+  const handed = handedOff(task).map(([id]) => labelOf(styles, id))
+  if (handed.length) return `With the orchestrator: ${handed.join(', ')}`
+  return 'Waiting on the orchestrator'
+}
+
 /** Everything for the task view. */
 export function taskDetail(project, taskId, live, tokens) {
   const task = readTask(project.root, taskId)
@@ -386,6 +408,7 @@ export function taskDetail(project, taskId, live, tokens) {
   const steps = (task.steps ?? []).map(step => ({ ...step, status: shownStatus(step, task, events), label: labelOf(styles, step.owner) }))
   return {
     ...taskSummary(task, events, live),
+    now: nowLine(task, cards, styles),
     project: { id: project.id, name: project.name },
     agents: cards,
     roles: styles,
@@ -396,7 +419,7 @@ export function taskDetail(project, taskId, live, tokens) {
     stats: {
       active: cards.filter(card => card.state === 'running').length,
       agents: cards.filter(card => card.state !== 'not-started').length,
-      spent: cards.reduce((sum, card) => sum + card.spent, 0),
+      usage: cards.reduce((sum, card) => addUsage(sum, card.usage), emptyUsage()),
       stepsDone: steps.filter(step => step.status === 'done').length,
       steps: steps.length,
     },
@@ -423,7 +446,7 @@ export function projectMap(project) {
   return { name: project.name, branches: repoBranches(project), ...mapGraph(project.name, repos) }
 }
 
-/** Everything for the project view: tasks, a year of finished tasks, 90 days of tokens by role. */
+/** Everything for the project view: tasks, a year of finished tasks, 90 days of usage by agent type. */
 export function projectDetail(project, live, tokens) {
   const tasks = listTasks(project.root)
   const withEvents = tasks.map(task => ({ task, events: readEvents(task.taskDir) }))
@@ -433,7 +456,7 @@ export function projectDetail(project, live, tokens) {
     ...Object.entries(task.agents ?? {}).filter(([, agent]) => agent.session).map(([step, agent]) => [teamOf(task)[step] ? typeOf(teamOf(task)[step]) : step, agent.session]),
   ]
   const summaries = withEvents
-    .map(item => ({ ...taskSummary(item.task, item.events, live), spent: sessionsOf(item).reduce((sum, [, session]) => sum + (tokens.session(session)?.spent ?? 0), 0) }))
+    .map(item => ({ ...taskSummary(item.task, item.events, live), usage: sessionsOf(item).reduce((sum, [, session]) => addUsage(sum, tokens.session(session)?.usage), emptyUsage()) }))
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
   const names = byName(live)
   const agentsWorking = withEvents
@@ -463,7 +486,7 @@ export function projectDetail(project, live, tokens) {
     for (const [role, session] of sessionsOf(item)) {
       for (const row of tokens.daily(session)) {
         byDay[row.day] ??= {}
-        byDay[row.day][role] = (byDay[row.day][role] ?? 0) + row.spent
+        byDay[row.day][role] = addUsage(byDay[row.day][role] ?? emptyUsage(), row.usage)
       }
     }
   }

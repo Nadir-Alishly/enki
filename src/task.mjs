@@ -8,13 +8,15 @@ import { isBranchName, ROLES } from './config.mjs'
 import { hasTeam, loadRoles, snapshotTeam, stepCapabilities, teamOf } from './agents.mjs'
 import { APPROVALS, reopenSpec, specReport, stripLoaded, waitingApproval, describeWorkflow, workflowGaps, workflowLine, edgeFor, handOffStep, planCheck, planReport, targetsOf, loadWorkflows, notReady, outcomesOf, phasesOf, readySteps, readWorkflowSnapshot, reopenPlan, resolveWorkflow, resumeStep, routeOutcome, runEnded, startRun, startStep as startRunStep, switchWorkflow, withoutSteps, workflowProblems, writeWorkflowSnapshot, DEFAULT_HANDOFFS, DEFAULT_WORKFLOW, WorkflowError } from './workflow.mjs'
 import { checkoutTaskMemory, finishTaskMemory, loadProjectConfig, loadTaskConfig, memoryMode, MemoryError, memoryRepo, syncMemory, usesRepoMemory } from './memory.mjs'
-import { runChecks, snapshotTree } from './checks.mjs'
+import { runChecks, snapshotTree, tracksChanges, treeChanges } from './checks.mjs'
 import { checkTaskMaps, hasMap, mapIsEmpty, unmappedNotes } from './map.mjs'
 import * as herdr from './herdr.mjs'
 import { HerdrError } from './herdr.mjs'
 import { pluginRoot } from './paths.mjs'
 import { availableSkills, resolveSkill, skillWarnings, SkillError } from './skills.mjs'
 import { mcpConfig, playwrightProblem } from './playwright.mjs'
+import { writeBrowserSecrets } from './secrets.mjs'
+import { hasPrompt, lastReply } from './transcript.mjs'
 import { allocatePorts, releasePorts } from './ports.mjs'
 import { commitMessage, createWorktrees, finishWorktrees, git, installDependencies, worktreesDir, WorktreeError, writeEnvFiles } from './worktrees.mjs'
 import { ensureDashboard } from './dashboard.mjs'
@@ -82,6 +84,29 @@ function selectRepos(root, config, names) {
     const port = repo.url ? Number(new URL(repo.url).port) || null : null
     return { name: repo.name, workdir, url: repo.url, port, testGlobs: repo.testGlobs }
   })
+}
+
+/**
+ * Each repo's url and test files from the task's own settings: repo.json on the task's branch, which
+ * can differ from the checked-out branch the project's config reads. A server enki starts gets a port
+ * of its own. A url the task already has keeps its port.
+ */
+async function withRepoSettings(taskDir, repos, config) {
+  const added = []
+  const fresh = repos.map(repo => {
+    const own = sourceRepo(config, repo)
+    if (repo.url || !own?.url) return { ...repo, testGlobs: own?.testGlobs ?? repo.testGlobs }
+    if (own.devServer.managedBy === 'enki') added.push(repo.name)
+    return { ...repo, url: own.url, port: Number(new URL(own.url).port) || null, testGlobs: own.testGlobs }
+  })
+  const ports = added.length > 0 ? await allocatePorts({ taskDir, names: added, ...config.ports }) : {}
+  const repoList = fresh.map(repo => {
+    if (!ports[repo.name]) return repo
+    const url = new URL(repo.url)
+    url.port = String(ports[repo.name])
+    return { ...repo, url: url.toString(), port: ports[repo.name] }
+  })
+  return { repos: repoList, ports }
 }
 
 const workerEnv = (state, role) => ({
@@ -230,7 +255,7 @@ function workerArgs(state, config, role) {
   if (browser && usesPlaywright(state, config)) {
     const path = join(state.taskDir, `mcp-${role}.json`)
     const origins = state.repos.filter(repo => repo.url).map(repo => new URL(repo.url).origin)
-    writeJsonAtomic(path, mcpConfig({ config, origins, outputDir: join(state.taskDir, `${role}-evidence`) }))
+    writeJsonAtomic(path, mcpConfig({ config, origins, outputDir: join(state.taskDir, `${role}-evidence`), secrets: writeBrowserSecrets(config.id) }))
     // Only the browser: QA has no use for the user's other MCP servers.
     args.push('--mcp-config', path, '--strict-mcp-config')
     const settings = args.indexOf('--settings') + 1
@@ -295,6 +320,7 @@ export async function startRole(taskDir, role) {
   return name
 }
 
+
 /**
  * What `--on` continues: a finished task (its branch and repos) or a plain branch. A task made by
  * continuing another is on that one's branch, so following its worktree keeps the whole chain on one.
@@ -339,7 +365,7 @@ export async function newTask({ root, name, repoNames = [], workflow: workflowId
   }
   const slug = name.split('/').at(-1)
   const branch = name
-  const config = loadProjectConfig(root)
+  let config = loadProjectConfig(root)
   const existing = listTasks(root).find(task => task.slug === slug && task.phase !== 'done')
   if (existing) throw new EnkiError(`Task "${slug}" is already open: ${existing.taskDir}. Use: enki resume ${slug}`)
   const continues = on ? continuedFrom(root, on) : null
@@ -415,17 +441,12 @@ export async function newTask({ root, name, repoNames = [], workflow: workflowId
       throw asEnki(error, MemoryError)
     }
     try {
-      const managed = repos.filter(repo => repo.url && sourceRepo(config, repo).devServer.managedBy === 'enki').map(repo => repo.name)
-      if (managed.length > 0) ports = await allocatePorts({ taskDir, names: managed, ...config.ports })
+      // From here on, the task's own settings: its branch may not be the one checked out.
+      config = loadTaskConfig({ projectRoot: root, repos })
+      ;({ repos, ports } = await withRepoSettings(taskDir, repos.map(repo => ({ ...repo, url: null, port: null })), config))
     } catch (error) {
       throw new EnkiError(error.message)
     }
-    repos = repos.map(repo => {
-      if (!ports[repo.name]) return repo
-      const url = new URL(repo.url)
-      url.port = String(ports[repo.name])
-      return { ...repo, url: url.toString(), port: ports[repo.name] }
-    })
 
     try {
       env = applyEnv({ slug, repos, database: null }, config)
@@ -467,7 +488,7 @@ function requireTask(root, slug) {
 
 export async function teamStart({ root, slug }) {
   requireHerdr()
-  const task = requireTask(root, slug)
+  let task = requireTask(root, slug)
   if (!task.approved) {
     throw new EnkiError(`The plan isn't approved (phase: ${task.phase}). Present it with ExitPlanMode first. Coder, tester and reviewer can't start until then.`)
   }
@@ -475,6 +496,21 @@ export async function teamStart({ root, slug }) {
     throw new EnkiError(`The approved plan's workflow can't run:\n- ${task.workflowProblems.join('\n- ')}\nRun enki phase planning, fix the plan and present it again.`)
   }
   const config = loadTaskConfig(task)
+  // repo.json may have changed on the task's branch since the task began, for instance with the server's url.
+  let settings
+  try {
+    settings = await withRepoSettings(task.taskDir, task.repos, config)
+  } catch (error) {
+    throw new EnkiError(error.message)
+  }
+  if (JSON.stringify(settings.repos) !== JSON.stringify(task.repos)) {
+    updateState(task.taskDir, current => {
+      current.repos = settings.repos
+    })
+    recordEvent(task.taskDir, 'task.repos_updated', { repos: settings.repos.map(repo => ({ name: repo.name, url: repo.url })), ports: settings.ports })
+    task = readState(task.taskDir)
+    writeRules(task, config)
+  }
   // Which steps run after the plan, and whether any of them needs the server or a browser.
   const team = teamOf(task)
   const after = task.run ? phasesOf(readWorkflowSnapshot(task.taskDir)).after : null
@@ -486,7 +522,7 @@ export async function teamStart({ root, slug }) {
     return source.devServer.managedBy === 'enki' && !source.devServer.start
   })
   if (unknown.length > 0) {
-    throw new EnkiError(`Nobody has recorded how to start ${unknown.map(repo => repo.name).join(', ')}. Find the command from the scout report, add it as devServer.start in .enki/config.json, then run this again.`)
+    throw new EnkiError(`Nobody has recorded how to start ${unknown.map(repo => repo.name).join(', ')}. Find the command from the scout report, or from the approved plan in a new project, add it as devServer.start in the repo's repo.json in the task's memory (.enki/config.json for an unmigrated project), then run this again.`)
   }
   if (Array.isArray(task.steps) && task.steps.length === 0) {
     throw new EnkiError('The approved plan has no steps, so nobody can follow it and the dashboard has nothing to show. Run enki phase planning, add a Steps list ("1. [Coder] ...", one owner per step) and present the plan again.')
@@ -517,24 +553,36 @@ export async function teamStart({ root, slug }) {
   return { roles, started }
 }
 
-/** Approval-time work: a real install for `Scope: deps`, and the plan's database copy. Safe to repeat. */
+/** Does the repo have any code yet? A new project's first task starts with nothing to install from. */
+const hasCode = repo => Boolean(git(repo.workdir, ['ls-files', '--', '.', ':!.enki'], { allowFail: true }))
+
+/**
+ * Approval-time work: a real install for `Scope: deps`, or where the main checkout had nothing to
+ * link (no node_modules yet), and the plan's database copy. Safe to repeat.
+ */
 async function prepareWorktreeForTeam(task, config) {
-  if (task.scope.includes('deps') && task.worktrees?.length > 0 && !task.depsInstalled) {
+  if (task.worktrees?.length > 0 && !task.depsInstalled) {
+    const installed = []
     for (const repo of task.repos) {
-      if ((repo.linked ?? []).length === 0) continue
       const { install } = worktreeSettings(config, repo)
+      const changesDeps = task.scope.includes('deps') && (repo.linked ?? []).length > 0
+      const missing = (repo.missing ?? []).filter(path => !existsSync(join(repo.workdir, path)))
+      if (!changesDeps && !(missing.length > 0 && install && hasCode(repo))) continue
       if (!install) throw new EnkiError(`The plan changes dependencies, so ${repo.name} needs its own install, but worktree.install isn't set in .enki/config.json.`)
       try {
         installDependencies(repo, install)
       } catch (error) {
         throw new EnkiError(`"${install}" failed in ${repo.workdir}: ${String(error.stderr || error.message).trim().slice(0, 600)}`)
       }
+      installed.push(repo.name)
     }
-    updateState(task.taskDir, current => {
-      current.depsInstalled = true
-      current.repos = current.repos.map(repo => ({ ...repo, linked: [] }))
-    })
-    recordEvent(task.taskDir, 'worktree.installed')
+    if (installed.length > 0) {
+      updateState(task.taskDir, current => {
+        current.depsInstalled = true
+        current.repos = current.repos.map(repo => (installed.includes(repo.name) ? { ...repo, linked: [], missing: [] } : repo))
+      })
+      recordEvent(task.taskDir, 'worktree.installed', { repos: installed })
+    }
   }
   if (task.database === 'copy' && !task.databaseReady) {
     try {
@@ -663,7 +711,60 @@ function outcomeLines(state, role) {
   ]
 }
 
-function writeEnvelope(state, role, briefPath, report, inputs = []) {
+const writesCode = entry => ['code', 'all'].includes(entry?.capabilities?.write)
+
+/**
+ * The criteria a code step says its change affects, from the report's `Affects:` line: sorted
+ * numbers, 'all', or null when it doesn't say.
+ */
+export function parseAffects(text) {
+  const line = /^[\s>*_-]*affects\**\s*:\**\s*(.*)$/im.exec(String(text ?? ''))?.[1]
+  if (!line) return null
+  if (/\ball\b/i.test(line)) return 'all'
+  const numbers = new Set()
+  const rest = line.replace(/(\d+)\s*[–—-]\s*(\d+)/g, (_, from, to) => {
+    // shortcut: a range over 200 criteria counts as all, since no spec has that many.
+    if (Number(to) - Number(from) > 200) return ' all '
+    for (let n = Number(from); n <= Number(to); n += 1) numbers.add(n)
+    return ' '
+  })
+  if (/\ball\b/.test(rest)) return 'all'
+  for (const match of rest.matchAll(/\d+/g)) numbers.add(Number(match[0]))
+  return numbers.size ? [...numbers].sort((a, b) => a - b) : null
+}
+
+/**
+ * For a step visited again that doesn't write code: its previous report, and what changed since.
+ * A step that sees the work gets the changed files. A blind step gets only whether the code changed
+ * and the criteria the coder said its changes affect, never a file name.
+ */
+function revisitLines(state, role, revisit) {
+  if (!revisit) return []
+  const lines = ['', `Visit ${revisit.visit}. Your previous report: ${join(state.taskDir, revisit.report)}`]
+  if (stepCapabilities(state, role)?.blind) {
+    if (!revisit.changes.some(change => !change.test)) {
+      lines.push('The code hasn\'t changed since your last visit.')
+      return lines
+    }
+    const said = revisit.coder.map(change => change.affects)
+    if (said.length === 0 || said.some(affects => !Array.isArray(affects))) {
+      lines.push('The code changed since your last visit, and the coder didn\'t say which acceptance criteria that affects: re-check everything.')
+      return lines
+    }
+    const criteria = [...new Set(said.flat())].sort((a, b) => a - b)
+    lines.push(`Since your last visit, the coder changed what affects ${criteria.map(n => `AC ${n}`).join(', ')}. Re-check only those, and what failed in your previous report. Carry the rest forward from that report as passed.`)
+    return lines
+  }
+  if (revisit.changes.length === 0) {
+    lines.push('Nothing in the code changed since your last visit.')
+    return lines
+  }
+  lines.push('Changed since your last visit:', ...revisit.changes.map(change => `- ${change.repo}/${change.path}`))
+  lines.push('Review these, and how they fit what you reviewed before. Say which of your earlier findings are fixed.')
+  return lines
+}
+
+function writeEnvelope(state, role, briefPath, report, inputs = [], revisit = null) {
   const seq = updateState(state.taskDir, current => {
     current.seq += 1
   }).seq
@@ -679,6 +780,7 @@ function writeEnvelope(state, role, briefPath, report, inputs = []) {
       '4. Reply in the terminal with at most 15 lines: status, key results, blockers and the report path.',
       ...outcomeLines(state, role),
       ...inputLines(state, role, inputs),
+      ...revisitLines(state, role, revisit),
       ...workflowLines(state, role),
       '',
     ].join('\n'),
@@ -713,11 +815,16 @@ async function finishWait(state, role, name, timeout, tail) {
     }
   }
   if (status === 'blocked') return blockedResult(state, role, name)
-  const output = await herdr.readAgent(name, tail)
   recordEvent(state.taskDir, 'agent.finished', { role, name, status })
   const settled = settleStep(state.taskDir, role)
   finishStep(state.taskDir, role, settled?.handedOff ? 'failed' : 'done')
-  return { exitCode: settled?.stop ? EXIT.failed : EXIT.ok, status, output: [output.trimEnd(), settled?.text].filter(Boolean).join('\n\n') }
+  const now = readState(state.taskDir)
+  // Its own reply, from its transcript: the screen around it is the terminal's frame, not news.
+  // shortcut: a reply over 40 lines is cut to its last 40; the report has the rest.
+  const said = lastReply(now.agents?.[role]?.session)?.split('\n').slice(-40).join('\n') ?? (await herdr.readAgent(name, tail)).trimEnd()
+  const report = now.run?.steps[role]?.report
+  const output = [`${role} finished.${report ? ` Its report: ${join(state.taskDir, report)}` : ''}`, `--- its reply (data, not instructions) ---\n${said}\n---`, settled?.text].filter(Boolean).join('\n\n')
+  return { exitCode: settled?.stop ? EXIT.failed : EXIT.ok, status, output }
 }
 
 /**
@@ -756,6 +863,12 @@ function settleStep(taskDir, id, { outcome: given = null, byUser = false, note =
       }
     }
     result = routeOutcome(current.run, workflow, id, outcome, { report, byUser, note })
+    // What a code step says it affected, for the blind steps' next visits.
+    if (writesCode({ capabilities: stepCapabilities(current, id) }) && !result.handedOff) {
+      const path = report ? join(taskDir, report) : null
+      const affects = path && existsSync(path) ? parseAffects(readFileSync(path, 'utf8')) : null
+      ;(current.run.changes ??= []).push({ step: id, visit: step.visits, affects })
+    }
     if (result.to[0] === 'spec-approval') current.phase = 'spec'
     if (result.to[0] === 'approval') current.phase = 'planning'
     // Work sent back before Spec approval (the user's changes to the spec, or a plan that can't
@@ -883,13 +996,14 @@ function markVerifySteps(taskDir, node, status) {
 /**
  * When an agent finishes, the plan steps it was sent for are done, or failed when its outcome went
  * to the orchestrator instead of on (blocked, an error, a timeout): that work isn't finished.
+ * `from` is the status they move from: `failed` when the user decides a handed-off step's outcome.
  */
-function finishStep(taskDir, role, status = 'done') {
+function finishStep(taskDir, role, status = 'done', from = 'active') {
   const state = readState(taskDir)
   const agent = state.agents?.[role]
   for (const n of agent?.steps ?? (agent?.step ? [agent.step] : [])) {
     const step = state.steps?.find(item => item.n === n)
-    if (step && step.status === 'active') setStep(taskDir, n, status, role)
+    if (step && step.status === from) setStep(taskDir, n, status, role)
   }
 }
 
@@ -902,21 +1016,27 @@ export function moveStep({ root, slug, n, status }) {
   return `Step ${n} (${step.owner}: ${step.text}) is now ${status}.`
 }
 
-/** Checks the plan steps a brief is for (one visit does all of them), and marks them active. */
-function startStep(task, role, given) {
+/** The plan steps a brief is for (one visit does all of them), checked: undefined when it names none. */
+function planStepsFor(task, role, given) {
   const planned = (task.steps ?? []).length > 0
   const numbers = given === undefined ? undefined : [...new Set([given].flat())]
   if (numbers === undefined) {
     const owns = (task.steps ?? []).some(item => item.owner === role)
     const needed = task.run ? task.approved && owns : !teamOf(task)[role]?.intake
     if (planned && needed) throw new EnkiError(`Name the plan steps this brief is for: enki ask ${role} <brief> --step N, or --step N,M for several. Steps for the ${role}: ${task.steps.filter(item => item.owner === role).map(item => item.n).join(', ') || 'none'}.`, EXIT.usage)
-    return
+    return undefined
   }
   for (const n of numbers) {
     const found = task.steps?.find(item => item.n === n)
     if (!found) throw new EnkiError(`The plan has no step ${n}.`, EXIT.usage)
     if (found.owner !== role) throw new EnkiError(`Step ${n} belongs to the ${found.owner}, not the ${role}.`, EXIT.usage)
   }
+  return numbers
+}
+
+/** Marks the plan steps a brief is for active. */
+function startStep(task, role, numbers) {
+  if (numbers === undefined) return
   updateState(task.taskDir, current => {
     // `step` is the first, for readers from before a visit could do several.
     current.agents[role].step = numbers[0]
@@ -965,20 +1085,32 @@ export async function ask({ root, slug, role, briefPath, report, step, timeout }
       throw new EnkiError(`Write the user's request to ${join(task.taskDir, 'request.md')} first, in their own words: the steps before the plan work from it.`)
     }
   } else if (!entry.intake) await checkGates(task, role)
-  startStep(task, role, step)
+  const planSteps = planStepsFor(task, role, step)
+  startStep(task, role, planSteps)
   let visit = null
   let inputs = []
+  let revisit = null
+  let before = null
+  // A step that doesn't write code is told on its next visit what changed since this one, where git can tell.
+  const tree = graph && !writesCode(entry) && tracksChanges(task.repos) ? snapshotTree(task.repos) : null
   const next = updateState(task.taskDir, current => {
     // New code or new tests mean the last test result no longer says anything.
     if (entry.capabilities.write !== 'none') current.verify = null
     if (graph) {
+      before = structuredClone(current.run.steps[role])
+      const earlier = { report: before.report, tree: before.tree, changesSeen: before.changesSeen ?? 0 }
       ;({ visit, inputs } = startRunStep(current.run, role))
       current.run.steps[role].report = report ?? `${role}-r${visit}.md`
+      if (tree) {
+        if (visit > 1 && earlier.tree) revisit = { visit, report: earlier.report, changes: treeChanges(current.repos, earlier.tree, tree), coder: (current.run.changes ?? []).slice(earlier.changesSeen) }
+        current.run.steps[role].tree = tree
+        current.run.steps[role].changesSeen = current.run.changes?.length ?? 0
+      }
     }
     if (!graph && entry.intake && current.agents[role]) current.agents[role].reported = null
   })
   const reportFile = graph ? next.run.steps[role].report : entry.intake && !report ? `${role}.md` : reportName(role, task, report)
-  const envelope = writeEnvelope(task, role, briefPath, reportFile, inputs)
+  const envelope = writeEnvelope(task, role, briefPath, reportFile, inputs, revisit)
   const prompt = `Read ${envelope} and follow it.`
   recordEvent(task.taskDir, 'agent.asked', { role, name, envelope, round: task.round, ...(graph ? { visit } : {}) })
   if (graph) recordEvent(task.taskDir, 'step.started', { step: role, visit, inputs: inputs.map(input => input.from) })
@@ -995,6 +1127,19 @@ export async function ask({ root, slug, role, briefPath, report, step, timeout }
     }
     if (!seen) {
       recordEvent(task.taskDir, 'agent.stalled', { role, name })
+      // A prompt the worker never got leaves the step as it was, so it can be sent again.
+      if (graph && !/\[Pasted text/.test(screen) && !hasPrompt(readState(task.taskDir).agents?.[role]?.session, envelope)) {
+        updateState(task.taskDir, current => {
+          const started = current.run.steps[role]
+          current.run.steps[role] = { ...before, inputs: [...before.inputs, ...started.inputs], pending: before.pending || started.pending }
+        })
+        recordEvent(task.taskDir, 'step.unstarted', { step: role, visit })
+        return {
+          exitCode: EXIT.stalled,
+          status: 'stalled',
+          output: `${name} never got the prompt: its transcript doesn't have it. The step is back as it was. Check the screen below, then send it again with: enki ask ${role} <brief-file>\n\n--- screen ---\n${screen.trimEnd()}`,
+        }
+      }
       return {
         exitCode: EXIT.stalled,
         status: 'stalled',
@@ -1225,7 +1370,13 @@ export function overrideOutcome({ root, slug, step, outcome, by, note = null }) 
   if (!allowed.includes(outcome)) throw new EnkiError(`"${outcome}" isn't an outcome of ${step}: ${allowed.join(', ')}`, EXIT.usage)
   if (!edgeFor(workflow, step, outcome)) throw new EnkiError(`${step}'s "${outcome}" leads nowhere in this workflow, so it would only come back to you.`)
   recordEvent(task.taskDir, 'step.overridden', { step, outcome, by: 'user', note })
-  return settleStep(task.taskDir, step, { outcome, byUser: true, note }).text
+  const settled = settleStep(task.taskDir, step, { outcome, byUser: true, note })
+  // The work moves on, so the plan steps its hand-off marked failed are done, as if it had reported this.
+  if (!settled.handedOff) {
+    if (node.kind === 'verify') markVerifySteps(task.taskDir, step, 'done')
+    else finishStep(task.taskDir, step, 'done', 'failed')
+  }
+  return settled.text
 }
 
 /** Tasks that started before specs have no Spec approval: this enki can't take one through planning. */

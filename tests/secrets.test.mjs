@@ -28,6 +28,7 @@ test('a secret is stored outside the repo for the user only, read by name, and s
   assert.equal(statSync(file).mode & 0o777, 0o600)
   assert.equal(project.enki(['secret', 'list']).out.trim(), 'qa-password')
   assert.equal(project.enki(['secret', 'get', 'qa-password'], project.asWorker('qa')).out, `${VALUE}\n`, 'an agent reads it by name')
+  assert.equal(project.enki(['secret', 'get', 'qa-password'], project.asWorker('qa')).code, 0)
   assert.notEqual(project.enki(['secret', 'set', 'other', 'value-1'], project.asWorker('qa')).code, 0, 'an agent never sets one')
   assert.notEqual(project.enki(['secret', 'set', 'Bad Name', 'value-1']).code, 0)
 })

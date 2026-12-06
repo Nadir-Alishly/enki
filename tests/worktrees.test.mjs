@@ -1,7 +1,7 @@
 // Worktrees for parallel tasks, against real git repositories.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -357,6 +357,32 @@ test('Scope: deps replaces the link with a real install', () => {
   assert.ok(!lstatSync(modules).isSymbolicLink())
   assert.ok(existsSync(join(modules, 'installed')))
   assert.ok(existsSync(join(project.web, 'node_modules/pkg')), 'the main tree keeps its own')
+})
+
+test('with nothing to link from the main checkout, the task gets its own install', () => {
+  const project = gitProject({ worktree: { install: 'mkdir node_modules && touch node_modules/installed' } })
+  rmSync(join(project.web, 'node_modules'), { recursive: true })
+  assert.equal(project.enki(['task', 'new', 'demo']).code, 0)
+  assert.deepEqual(project.state('demo').repos[0].missing, ['node_modules'])
+  project.hook('post-tool-use', { tool_name: 'ExitPlanMode', tool_response: { plan: project.planReady('# Plan') } }, IDENTITY)
+  assert.equal(project.enki(['team', 'start']).code, 0)
+  assert.ok(existsSync(join(worktreeOf(project), 'node_modules/installed')), 'installed without Scope: deps')
+  assert.ok(!existsSync(join(project.web, 'node_modules')), 'the main tree is left alone')
+})
+
+test('a repo with no code yet has nothing to install from, so team start leaves it to the coder', () => {
+  const project = gitProject({ worktree: { install: 'mkdir node_modules && touch node_modules/installed' } }, { commit: false })
+  for (const path of ['node_modules', 'src', '.gitignore', '.env.example', '.env', '.env.local']) rmSync(join(project.web, path), { recursive: true })
+  mkdirSync(join(project.web, '.enki'), { recursive: true })
+  writeFileSync(join(project.web, '.enki/notes.md'), '# web\n')
+  project.gitIn('add', '.enki')
+  project.gitIn('commit', '-qm', 'enki setup')
+  const created = project.enki(['task', 'new', 'demo'])
+  assert.equal(created.code, 0, created.err)
+  project.hook('post-tool-use', { tool_name: 'ExitPlanMode', tool_response: { plan: project.planReady('Scope: deps') } }, IDENTITY)
+  const team = project.enki(['team', 'start'])
+  assert.equal(team.code, 0, team.err)
+  assert.ok(!existsSync(join(worktreeOf(project), 'node_modules')))
 })
 
 test('Scope: deps without an install command is refused', () => {

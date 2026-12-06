@@ -469,14 +469,35 @@ test('a busy worker gets no new prompt', () => {
   assert.match(result.err, /enki wait scout/)
 })
 
-test('a stalled prompt is reported and never resent', () => {
+test('a stalled prompt the worker never got leaves the step as it was, so it can be sent again', () => {
   const project = started(makeProject())
+  const step = () => project.state('demo').run.steps.scout
+  const before = step()
   project.herdr.script(script => { script.prompt = { 'scout-demo': ['stall'] } })
   const result = project.enki(['ask', 'scout', project.brief()])
   assert.equal(result.code, 6)
-  assert.match(result.out, /Don't resend/)
-  assert.equal(project.herdr.calls('agent', 'prompt').length, 1)
+  assert.match(result.out, /never got the prompt.*send it again with: enki ask scout/)
   assert.equal(project.herdr.calls('agent', 'send-keys').length, 0)
+  assert.deepEqual({ status: step().status, visits: step().visits }, { status: before.status, visits: before.visits })
+  assert.equal(project.enki(['ask', 'scout', project.brief()]).code, 0)
+  assert.equal(project.herdr.calls('agent', 'prompt').length, 2)
+  assert.equal(step().visits, 1)
+})
+
+test('a stalled prompt the worker did get is never resent', () => {
+  const project = started(makeProject())
+  project.herdr.script(script => { script.prompt = { 'scout-demo': ['stall'] } })
+  // The worker's transcript has the prompt: it got it, just slowly.
+  const dir = join(project.base, 'home', '.claude', 'projects', '-work')
+  mkdirSync(dir, { recursive: true })
+  const envelope = join(project.taskDir('demo'), 'briefs', '001-scout.prompt.md')
+  writeFileSync(join(dir, 'session-scout-demo.jsonl'), `${JSON.stringify({ type: 'user', message: { content: `Read ${envelope} and follow it.` } })}\n`)
+  const result = project.enki(['ask', 'scout', project.brief()])
+  assert.equal(result.code, 6)
+  assert.match(result.out, /Don't resend/)
+  assert.equal(project.state('demo').run.steps.scout.status, 'running')
+  assert.equal(project.enki(['ask', 'scout', project.brief()]).code, 1)
+  assert.equal(project.herdr.calls('agent', 'prompt').length, 1)
 })
 
 test('a prompt stuck as pasted text gets Enter once', () => {

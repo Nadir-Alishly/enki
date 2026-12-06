@@ -25,6 +25,8 @@ Then open Claude Code in your project, inside a herdr pane:
 
 Start a new session afterwards. It runs as the orchestrator: name a task, describe the change, and it begins. Enki does nothing in projects without `.enki/config.json`.
 
+An empty folder works too: run `git init`, then `/enki:init`, and commit `.enki/` on your working branch (`dev` by default) before the first task. That task's plan picks the stack and its test and start commands.
+
 For QA's browser, type `! enki playwright install` at the Claude Code prompt once ([more](docs/servers-and-browser.md#browser-testing)). The `enki` command comes with the plugin, so it works inside Claude Code and not in your own terminal.
 
 ### Updating
@@ -58,7 +60,7 @@ With enki's **Full** workflow, the default:
 6. **Tests and code, in parallel.** The tester writes tests from the spec, without seeing the code, while the coder implements.
 7. **Verify and manual checks, in parallel.** Enki runs the tests itself, with no agent and no tokens, while QA starts the server and uses the software in a browser.
 8. **Review.** The reviewer reads the diff once tests pass.
-9. **Loops.** Failing tests, QA's bugs and the reviewer's changes go back to the coder, each at most 3 times. Past that, only you decide how to go on.
+9. **Loops.** Failing tests, QA's bugs and the reviewer's changes go back to the coder, each at most 3 times. Past that, only you decide how to go on. On each visit after a fix, the tester, QA and the reviewer stay in the same session and re-check only what the fix could have changed: the coder names the acceptance criteria it affected, and enki lists the changed files ([more](docs/agents-and-workflows.md#visits-after-a-fix)).
 10. **Report.** Each repo's map (or notes) is updated, and you get a report with a scored retrospective on how the task was run.
 
 A plan can pick another workflow, such as **Quick fix** (no scout: a short spec and plan, then the coder, tests and review), **Research** (read-only) or **Map** (builds a repo's [codebase map](docs/memory.md#the-codebase-map)), or one of your own: [agents and workflows](docs/agents-and-workflows.md) are yours to define, share and edit in the dashboard's studio.
@@ -73,7 +75,7 @@ Agents never commit. Each task works in its own git worktree, and when it finish
 |---|---|
 | [Parallel tasks](docs/tasks.md) | Branches and worktrees, continuing a PR, ports, env files, databases |
 | [Dev servers and browser testing](docs/servers-and-browser.md) | How enki runs your servers, and QA's browser |
-| [Dashboard](docs/dashboard.md) | Every page of the local dashboard, and how it works |
+| [Dashboard](docs/dashboard.md) | Every page of the local dashboard, token usage and what it would cost, and how it works |
 | [Agents and workflows](docs/agents-and-workflows.md) | Making your own agents and workflows, sharing them, worker skills |
 | [Memory](docs/memory.md) | The codebase map, and keeping memory in the repo or private |
 | [Commands and configuration](docs/configuration.md) | Skills, the `enki` CLI, `.enki/config.json`, permission modes |

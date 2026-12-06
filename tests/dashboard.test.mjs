@@ -8,6 +8,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { TokenCache } from '../dashboard/tokens.mjs'
 import { titleOf, windowFor } from '../dashboard/model.mjs'
+import { addUsage, emptyUsage, isLong, usageOf } from '../dashboard/pricing.mjs'
 import { makeProject } from './helpers/harness.mjs'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -76,6 +77,9 @@ function transcript(project, session, lines) {
   appendFileSync(join(dir, `${session}.jsonl`), lines.map(line => `${JSON.stringify(line)}\n`).join(''))
 }
 
+/** A copy with its cost rounded past float noise, for comparing. */
+const rounded = item => ({ ...item, usage: { ...item.usage, cost: Math.round(item.usage.cost * 1e9) / 1e9 } })
+
 const usageLine = (id, at, usage, model = 'claude-sonnet-5-5') => ({ type: 'assistant', timestamp: at, message: { id, model, usage } })
 
 // The token reader
@@ -89,17 +93,34 @@ test('tokens count each message once, and only complete lines', t => {
   const usage = { input_tokens: 10, cache_creation_input_tokens: 1000, cache_read_input_tokens: 5000, output_tokens: 90 }
   const first = usageLine('m1', '2026-11-08T10:00:00.000Z', usage)
   transcript(project, 's1', [first, first, first, { type: 'user', message: { content: 'hi' } }])
-  assert.deepEqual(db.session('s1'), { spent: 1100, context: 6010, model: 'claude-sonnet-5-5', at: '2026-11-08T10:00:00.000Z' })
+  // Sonnet 5.5: $2 in, $10 out, five-minute cache writes at 1.25x, cache reads at $0.10, per million.
+  const firstUsage = { input: 10, cacheWrite: 1000, cacheRead: 5000, output: 90, cost: 0.00392, unpriced: 0 }
+  assert.deepEqual(rounded(db.session('s1')), { usage: firstUsage, context: 6010, model: 'claude-sonnet-5-5', at: '2026-11-08T10:00:00.000Z' })
 
   // A line still being written is left for next time.
   const dir = join(project.base, 'claude', 'projects', '-some-folder', 's1.jsonl')
   const second = JSON.stringify(usageLine('m2', '2026-11-08T11:00:00.000Z', { input_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 7000, output_tokens: 20 }, 'claude-haiku-5-5'))
   appendFileSync(dir, second.slice(0, 40))
-  assert.equal(db.session('s1').spent, 1100)
+  assert.deepEqual(rounded(db.session('s1')).usage, firstUsage)
   appendFileSync(dir, `${second.slice(40)}\n`)
-  assert.deepEqual(db.session('s1'), { spent: 1125, context: 7005, model: 'claude-haiku-5-5', at: '2026-11-08T11:00:00.000Z' })
-  assert.equal(db.daily('s1').reduce((sum, day) => sum + day.spent, 0), 1125)
+  // Haiku 5.5: $0.10 in, $0.50 out, cache reads at $0.01.
+  const both = { input: 15, cacheWrite: 1000, cacheRead: 12000, output: 110, cost: 0.0040005, unpriced: 0 }
+  assert.deepEqual(rounded(db.session('s1')), { usage: both, context: 7005, model: 'claude-haiku-5-5', at: '2026-11-08T11:00:00.000Z' })
+  assert.deepEqual(rounded({ usage: db.daily('s1').reduce((sum, day) => addUsage(sum, day.usage), emptyUsage()) }).usage, both)
   assert.equal(db.session('missing'), null)
+})
+
+test('prices follow the model, the cache duration, fast mode and long prompts', () => {
+  const row = (model, extra) => ({ model, fresh: 1e6, write5m: 0, write1h: 0, read: 0, output: 0, ...extra })
+  assert.equal(usageOf([row('claude-opus-5-5')]).cost, 4)
+  assert.equal(usageOf([row('claude-opus-5-5[1m]', { fresh: 0, output: 1e6 })]).cost, 20, 'a [1m] name is the same model')
+  assert.equal(usageOf([row('claude-opus-5-5', { fresh: 0, write1h: 1e6 })]).cost, 8, 'an hour-long cache write costs 2x input')
+  assert.equal(usageOf([row('claude-opus-5-5', { speed: 'fast' })]).cost, 8, 'fast mode doubles it')
+  assert.equal(usageOf([row('claude-opus-5', { fresh: 0, read: 1e6 })]).cost, 0.5, 'not Opus 5.5: the longest matching id wins')
+  assert.equal(usageOf([row('claude-haiku-5-5', { long: 1 })]).cost, 0.5, 'Haiku 5.5 past 100K of prompt costs 5x')
+  assert.equal(isLong('claude-haiku-5-5', 100001), true)
+  assert.equal(isLong('claude-opus-5-5', 900000), false)
+  assert.deepEqual(usageOf([row('gpt-9')]), { input: 1e6, cacheWrite: 0, cacheRead: 0, output: 0, cost: 0, unpriced: 1e6 }, 'an unknown model is counted, not priced')
 })
 
 test('a task title is the first sentence of its goal', () => {
@@ -281,14 +302,15 @@ test('the task view follows agents, steps, tokens and activity', async t => {
   assert.equal(coder.state, 'running')
   assert.deepEqual(coder.step, { n: 3, text: 'Implement', status: 'active' })
   assert.equal(coder.calls, 2)
-  assert.equal(coder.spent, 3000)
+  assert.deepEqual(rounded(coder).usage, { input: 100, cacheWrite: 2000, cacheRead: 40000, output: 900, cost: 0.0182, unpriced: 0 })
   assert.equal(coder.context, 42100)
   assert.equal(coder.contextWindow, 1000000, 'Sonnet 5.5 has a 1M window')
   const lead = task.agents.find(agent => agent.role === 'orchestrator')
   assert.equal(lead.state, 'running')
-  assert.equal(lead.spent, 810)
+  assert.equal(rounded(lead).usage.cost, 0.01034, 'Opus 5.5: $4 in, $20 out, cache reads at $0.20')
   assert.equal(lead.model, 'claude-opus-5-5')
-  assert.equal(task.stats.spent, 3810)
+  assert.deepEqual(rounded(task.stats).usage, { input: 110, cacheWrite: 2500, cacheRead: 49000, output: 1200, cost: 0.02854, unpriced: 0 })
+  assert.equal(task.now, 'Working: Coder', 'the phase says coding throughout: the line says who is at work')
   assert.equal(task.steps.find(step => step.n === 3).status, 'active')
   assert.ok(task.feed.some(item => item.role === 'coder' && /step 3, Implement: in progress/.test(item.text)))
 
@@ -503,10 +525,12 @@ test('the project view lists tasks, finished days and tokens by role', async t =
   assert.equal(list.projects[0].id, 'proj1')
   assert.equal(list.projects[0].tasks[0].status, 'abandoned')
   const detail = (await dash.get('/api/projects/proj1')).json()
-  assert.equal(detail.tasks[0].spent, 1000)
+  assert.equal(detail.tasks[0].usage.input, 0)
+  assert.equal(detail.tasks[0].usage.cacheWrite, 700, 'each kind of token apart')
+  assert.equal(detail.tasks[0].usage.output, 300)
   assert.equal(detail.heatmap.length, 53 * 7)
   assert.equal(detail.tokensByDay.length, 90)
-  assert.equal(detail.tokensByDay.at(-1).roles.orchestrator, 1000)
+  assert.equal(rounded({ usage: detail.tokensByDay.at(-1).roles.orchestrator }).usage.cost, 0.00475)
   assert.equal(detail.heatmap.reduce((sum, day) => sum + day.count, 0), 0, 'abandoned tasks are not counted as finished')
   assert.equal(detail.settings, undefined, 'settings have their own page')
   assert.equal((await dash.get('/api/projects/nope')).status, 404)
@@ -588,8 +612,8 @@ test('the project’s tokens are counted by agent type, whatever step or agent r
   const dash = dashboardFor(t, project)
   dash.run()
   const detail = (await dash.get('/api/projects/proj1')).json()
-  assert.equal(detail.tokensByDay.at(-1).roles.coder, 300, 'the coder step’s tokens go to the type of the agent that ran it')
-  assert.equal(detail.tokensByDay.at(-1).roles.tester, 50)
+  assert.equal(detail.tokensByDay.at(-1).roles.coder.output, 300, 'the coder step’s tokens go to the type of the agent that ran it')
+  assert.equal(detail.tokensByDay.at(-1).roles.tester.output, 50)
   for (const key of Object.keys(detail.roles)) assert.ok(['orchestrator', 'scout', 'spec', 'planner', 'coder', 'tester', 'qa', 'reviewer'].includes(key), `${key} is a type`)
   assert.equal(detail.roles.tester.label, 'Tester')
   const task = (await dash.get(`/api/projects/proj1/tasks/${encodeURIComponent(detail.tasks.find(item => item.slug === 'mine').id)}`)).json()

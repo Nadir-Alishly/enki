@@ -1,11 +1,12 @@
 // Repo memory that follows git, in both modes, against real git repositories.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { makeProject } from './helpers/harness.mjs'
-import { readMainMemoryTree } from '../src/memory.mjs'
+import { playbookTexts, readMainMemoryTree } from '../src/memory.mjs'
 
 const IDENTITY = { GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.invalid' }
 const git = (cwd, ...args) => spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...IDENTITY } }).stdout.trim()
@@ -514,6 +515,54 @@ test('a broken repo.json in a task refuses work, but the orchestrator can still 
   assert.equal(decision(refused), 'deny')
   assert.match(refused.json.hookSpecificOutput.permissionDecisionReason, /url: must be a localhost URL with a real port, not \{port\}/)
   assert.equal(write(p, repoJson, pane), null, 'the file that broke it stays fixable')
+})
+
+test('a task takes the server url and test files from repo.json on its own branch, not the checked-out one', () => {
+  const p = project({ memory: 'repo' })
+  const config = JSON.parse(readFileSync(join(p.root, '.enki/config.json'), 'utf8'))
+  delete config.repos[0].url
+  p.write(join(p.root, '.enki/config.json'), JSON.stringify(config))
+  // dev has no url; a branch the task continues has one.
+  p.write(join(p.repo('web'), '.enki/repo.json'), JSON.stringify({ test: ['true'] }))
+  git(p.repo('web'), 'commit', '-qam', 'no url on dev')
+  git(p.repo('web'), 'checkout', '-q', '-b', 'app')
+  p.write(join(p.repo('web'), '.enki/repo.json'), JSON.stringify({ test: ['true'], url: 'http://127.0.0.1:5173/app', testGlobs: ['spec/**'], devServer: { start: 'x' } }))
+  git(p.repo('web'), 'commit', '-qam', 'url on app')
+  git(p.repo('web'), 'checkout', '-q', 'dev')
+  const result = p.enki(['task', 'new', 'finish-app', '--on', 'app'])
+  assert.equal(result.code, 0, result.err)
+  const repo = taskRepo(p, 'finish-app')
+  assert.match(repo.url, /^http:\/\/127\.0\.0\.1:476\d\d\/app$/, 'its own url, on a port of its own')
+  assert.deepEqual(repo.testGlobs, ['spec/**'])
+})
+
+test('a url added to repo.json on the task branch after the task began is picked up at team start', () => {
+  const p = project({ memory: 'repo' })
+  const config = JSON.parse(readFileSync(join(p.root, '.enki/config.json'), 'utf8'))
+  delete config.repos[0].url
+  p.write(join(p.root, '.enki/config.json'), JSON.stringify(config))
+  p.write(join(p.repo('web'), '.enki/repo.json'), JSON.stringify({ test: ['true'] }))
+  git(p.repo('web'), 'commit', '-qam', 'no url on dev')
+  const pane = start(p, 'demo')
+  assert.equal(taskRepo(p, 'demo').url, null)
+  p.write(join(taskRepo(p, 'demo').memoryDir, 'repo.json'), JSON.stringify({ test: ['true'], url: 'http://127.0.0.1:5173/', testGlobs: ['spec/**'], devServer: { start: 'x' } }))
+  const plan = p.planReady('# Plan\n', pane)
+  p.hook('post-tool-use', { tool_name: 'ExitPlanMode', tool_response: { plan } }, { ...IDENTITY, ...pane })
+  const result = p.enki(['team', 'start'], pane)
+  assert.equal(result.code, 0, result.err)
+  const repo = taskRepo(p, 'demo')
+  assert.match(repo.url, /^http:\/\/127\.0\.0\.1:476\d\d\/$/)
+  assert.deepEqual(repo.testGlobs, ['spec/**'])
+  assert.ok(p.events('demo').some(event => event.type === 'task.repos_updated'))
+})
+
+test('a project whose root is its repo works without a playbook', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'enki-playbook-')))
+  const memoryDir = join(root, '.enki')
+  mkdirSync(memoryDir)
+  assert.deepEqual(playbookTexts({ projectRoot: root, repos: [{ name: '.', memoryDir }] }), [])
+  writeFileSync(join(memoryDir, 'playbook.md'), '## Coder\n\nKeep it small.\n')
+  assert.deepEqual(playbookTexts({ projectRoot: root, repos: [{ name: '.', memoryDir }] }), ['## Coder\n\nKeep it small.\n'], 'read once, not twice')
 })
 
 test('repo.json cannot move a repo', () => {

@@ -22,6 +22,8 @@ You may write test files and your own reports. You never change source: if somet
 
 **Regression tests:** when given a bug as behaviour, add a test that fails on it.
 
+**Visited again:** enki says what changed since your last visit. Work only on the acceptance criteria it names, and what failed in your previous report, and run only the tests that cover them: enki's own test run still runs the whole suite. Carry every other result forward from that report. Cover everything again only when enki says to re-check everything.
+
 You have no browser and never start servers. If your tests need a running server, say so in your reply.
 
 Tests must not wipe or rewrite existing data. Clean up only records your test created.

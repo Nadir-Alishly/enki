@@ -30,6 +30,26 @@ function save(projectId, secrets) {
   chmodSync(path, 0o600)
 }
 
+/**
+ * Writes the project's secrets as a dotenv file for Playwright MCP's `--secrets`, readable only by the user,
+ * and returns its path, or null when there are none. QA types a secret's name; the browser gets its value.
+ */
+export function writeBrowserSecrets(projectId) {
+  // Playwright's dotenv keeps a value whole inside single quotes or backticks; double quotes expand \n.
+  const lines = Object.entries(loadSecrets(projectId)).flatMap(([name, value]) => {
+    const quote = typeof value === 'string' && ["'", '`'].find(mark => !value.includes(mark))
+    // shortcut: a value with both ' and ` is left out (QA can still use enki secret get), quote-escape it if one turns up.
+    return quote ? [`${name}=${quote}${value}${quote}`] : []
+  })
+  if (!lines.length) return null
+  const dir = join(enkiHome(), 'secrets')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const path = join(dir, `${projectId}.browser.env`)
+  writeFileSync(path, `${lines.join('\n')}\n`, { mode: 0o600 })
+  chmodSync(path, 0o600)
+  return path
+}
+
 export function setSecret(projectId, name, value) {
   if (!SECRET_NAME.test(name ?? '')) throw new Error('A secret name: lowercase letters, digits and dashes, like qa-password.')
   if (typeof value !== 'string' || value.length < MIN_LENGTH) throw new Error(`A secret needs a value of ${MIN_LENGTH} characters or more.`)

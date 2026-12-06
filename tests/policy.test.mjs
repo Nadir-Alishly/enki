@@ -336,6 +336,7 @@ test('each project blocks its own server commands, in any language', () => {
     [{ start: 'python manage.py runserver 8000' }, ['python manage.py runserver', 'python manage.py runserver 9000']],
     [{ start: 'PORT=3000 ./bin/serve --hot' }, ['./bin/serve', 'PORT=4000 ./bin/serve']],
     [{ start: 'cd api && make dev' }, ['make dev']],
+    [{ start: 'python3 -m http.server {port} --bind 127.0.0.1' }, ['python3 -m http.server', 'python3 -m http.server 8000']],
     [{ start: 'db-up && ./start.sh', stop: './stop.sh --all' }, ['db-up', './start.sh', './stop.sh']],
   ]
   for (const [devServer, commands] of cases) {
@@ -350,6 +351,11 @@ test('a project server command blocks only itself', () => {
   const extra = { config: { repos: [{ devServer: { start: 'cd api && make dev' } }] } }
   for (const command of ['make test', 'make', 'cd api', 'cargo test']) {
     assert.equal(denied('coder', 'Bash', { command }, extra), null, command)
+  }
+  // A server run by an interpreter doesn't block the interpreter.
+  const python = { config: { repos: [{ devServer: { start: 'python3 -m http.server {port} --bind 127.0.0.1' } }] } }
+  for (const command of ['python3 -c "print(1)"', 'python3 tools/check.py', 'python3 -m json.tool data.json']) {
+    assert.equal(denied('orchestrator', 'Bash', { command }, python), null, command)
   }
 })
 

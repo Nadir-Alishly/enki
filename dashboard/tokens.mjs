@@ -1,11 +1,11 @@
 // Token use per Claude session, read from Claude Code's own transcripts and cached in SQLite.
 // A response can appear on many transcript lines with the same usage, so each message ID counts once.
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
+import { isLong, usageOf } from './pricing.mjs'
+import { transcriptPath } from '../src/transcript.mjs'
 
-const claudeDir = () => process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+const SUMS = 'model, speed, long, sum(fresh) AS fresh, sum(write5m) AS write5m, sum(write1h) AS write1h, sum(read) AS read, sum(output) AS output'
 
 export class TokenCache {
   constructor(path) {
@@ -19,22 +19,20 @@ export class TokenCache {
       );
       CREATE INDEX IF NOT EXISTS messages_session ON messages (session, at);
     `)
+    // Version 2 keeps each kind of token apart, for prices: every transcript is read again to fill them.
+    if (this.db.prepare('PRAGMA user_version').get().user_version < 2) {
+      for (const column of ['fresh', 'write5m', 'write1h', 'read', 'output', 'long']) this.db.exec(`ALTER TABLE messages ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
+      this.db.exec('ALTER TABLE messages ADD COLUMN speed TEXT; DELETE FROM files; PRAGMA user_version = 2')
+    }
     this.paths = new Map()
   }
 
-  /** Where a session's transcript is. Claude keeps one folder per working directory. */
+  /** Where a session's transcript is, remembered once found. */
   transcript(session) {
     if (this.paths.has(session)) return this.paths.get(session)
-    const base = join(claudeDir(), 'projects')
-    if (!existsSync(base)) return null
-    for (const dir of readdirSync(base)) {
-      const path = join(base, dir, `${session}.jsonl`)
-      if (existsSync(path)) {
-        this.paths.set(session, path)
-        return path
-      }
-    }
-    return null
+    const path = transcriptPath(session)
+    if (path) this.paths.set(session, path)
+    return path
   }
 
   /** Reads whatever the transcript gained since last time. Only complete lines are taken. */
@@ -57,8 +55,10 @@ export class TokenCache {
     const end = text.lastIndexOf('\n')
     if (end === -1) return
     const upsert = this.db.prepare(`
-      INSERT INTO messages (session, id, day, at, model, spent, context) VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (session, id) DO UPDATE SET spent = max(spent, excluded.spent), context = max(context, excluded.context), model = excluded.model
+      INSERT INTO messages (session, id, day, at, model, spent, context, fresh, write5m, write1h, read, output, speed, long) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (session, id) DO UPDATE SET spent = max(spent, excluded.spent), context = max(context, excluded.context), model = excluded.model,
+        fresh = max(fresh, excluded.fresh), write5m = max(write5m, excluded.write5m), write1h = max(write1h, excluded.write1h),
+        read = max(read, excluded.read), output = max(output, excluded.output), speed = excluded.speed, long = excluded.long
     `)
     this.db.exec('BEGIN')
     try {
@@ -76,8 +76,12 @@ export class TokenCache {
         const written = usage.cache_creation_input_tokens ?? 0
         const read = usage.cache_read_input_tokens ?? 0
         const output = usage.output_tokens ?? 0
+        // Writes without a breakdown are five-minute ones, the API's default.
+        const hour = Math.min(written, usage.cache_creation?.ephemeral_1h_input_tokens ?? 0)
         const day = new Date(entry.timestamp).toLocaleDateString('sv-SE')
-        upsert.run(session, message.id, day, entry.timestamp, message.model ?? null, input + written + output, input + written + read)
+        const model = message.model ?? null
+        const prompt = input + written + read
+        upsert.run(session, message.id, day, entry.timestamp, model, input + written + output, prompt, input, written - hour, hour, read, output, usage.speed ?? null, isLong(model, prompt) ? 1 : 0)
       }
       this.db.prepare('INSERT INTO files (path, offset) VALUES (?, ?) ON CONFLICT (path) DO UPDATE SET offset = excluded.offset').run(path, offset + Buffer.byteLength(text.slice(0, end + 1)))
       this.db.exec('COMMIT')
@@ -87,21 +91,23 @@ export class TokenCache {
     }
   }
 
-  /** Total spent, and the latest context size and model. */
+  /** The session's usage (see pricing.mjs), and its latest context size and model. */
   session(session) {
     if (!session) return null
     this.update(session)
-    const total = this.db.prepare('SELECT sum(spent) AS spent, count(*) AS messages FROM messages WHERE session = ?').get(session)
-    if (!total?.messages) return null
     const latest = this.db.prepare('SELECT context, model, at FROM messages WHERE session = ? ORDER BY at DESC LIMIT 1').get(session)
-    return { spent: total.spent, context: latest.context, model: latest.model, at: latest.at }
+    if (!latest) return null
+    const rows = this.db.prepare(`SELECT ${SUMS} FROM messages WHERE session = ? GROUP BY model, speed, long`).all(session)
+    return { usage: usageOf(rows), context: latest.context, model: latest.model, at: latest.at }
   }
 
-  /** Spent per local day for a session. */
+  /** Usage per local day for a session. */
   daily(session) {
     if (!session) return []
     this.update(session)
-    return this.db.prepare('SELECT day, sum(spent) AS spent FROM messages WHERE session = ? GROUP BY day').all(session)
+    const rows = this.db.prepare(`SELECT day, ${SUMS} FROM messages WHERE session = ? GROUP BY day, model, speed, long`).all(session)
+    const days = Map.groupBy(rows, row => row.day)
+    return [...days].map(([day, list]) => ({ day, usage: usageOf(list) }))
   }
 
   /** The transcript's size, so the server can tell when tokens changed without parsing. */
